@@ -4,7 +4,9 @@ import { MongooseModule } from '@nestjs/mongoose';
 
 import { User, UserSchema } from './user.schema';
 import { UserService } from './user.service';
-import { UserController } from './user.controller';
+import { UserIndexesMigration } from './user-indexes.migration';
+import { UserController, UsersController } from './user.controller';
+import { Plan, PlanSchema } from '../plans/plan.schema';
 
 @Module({
   imports: [
@@ -13,9 +15,13 @@ import { UserController } from './user.controller';
         name: User.name,
         schema: UserSchema,
       },
+      {
+        name: Plan.name,
+        schema: PlanSchema,
+      },
     ]),
   ],
-  controllers: [UserController],
-  providers: [UserService],
+  controllers: [UserController, UsersController],
+  providers: [UserService, UserIndexesMigration],
 })
 export class UserModule {}

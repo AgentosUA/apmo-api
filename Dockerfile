@@ -1,44 +1,52 @@
-# Use an official Node.js runtime as a parent image
-FROM node:20-slim
+# syntax=docker/dockerfile:1
 
-# Install required system dependencies
-RUN apt-get update && apt-get install -y \
-    liblzo2-2 \
-    libvorbis0a \
-    libvorbisfile3 \
-    libvorbisenc2 \
-    libogg0 \
-    libuchardet0 \
-    && rm -rf /var/lib/apt/lists/*
+# Node.js 26 — current Active LTS (since 2026-10-28, supported until 2029-04).
+ARG NODE_VERSION=26
+# pnpm version used for the lockfile (see "packageManager" in package.json).
+ARG PNPM_VERSION=12.10.1
 
-# Set the working directory inside the container
+# ---------- base ----------
+FROM node:${NODE_VERSION}-slim AS base
+ARG PNPM_VERSION
+ENV PNPM_HOME=/pnpm
+ENV PATH=$PNPM_HOME:$PATH
+# Corepack is no longer bundled with Node.js 25+, install pnpm with npm.
+RUN npm install -g pnpm@${PNPM_VERSION} && pnpm --version
 WORKDIR /app
 
-# Copy package.json and package-lock.json
-COPY package*.json ./
+# ---------- dependencies (all) ----------
+FROM base AS deps
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
+    pnpm config set store-dir /pnpm/store && \
+    pnpm install --frozen-lockfile
 
-# Install dependencies
-RUN npm install -g @nestjs/cli
-RUN npm install
+# ---------- dependencies (production only) ----------
+FROM base AS prod-deps
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
+    pnpm config set store-dir /pnpm/store && \
+    pnpm install --frozen-lockfile --prod
 
-# Copy the rest of the application code
+# ---------- build ----------
+FROM base AS build
+COPY --from=deps /app/node_modules ./node_modules
 COPY . .
+RUN pnpm build
 
-# Copy DePbo tools files to appropriate system directories
-COPY linux/bin/* /usr/local/bin/
-COPY linux/lib/* /usr/local/lib/
+# ---------- runtime ----------
+FROM node:${NODE_VERSION}-slim AS runner
 
-# Set the library path so the system can find the DePbo shared libraries
-ENV LD_LIBRARY_PATH="/usr/local/lib"
+WORKDIR /app
+ENV NODE_ENV=production
 
-# Ensure binaries are executable
-RUN chmod +x /usr/local/bin/*
+COPY package.json ./
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+# The app reads/writes missions via relative paths (public/missions/...),
+# so public/ must live next to dist/ in the working directory.
+COPY --from=build /app/public ./public
 
-# Build the NestJS application
-RUN npm run build
-
-# Expose the application port
 EXPOSE 3000
 
-# Command to run the application
 CMD ["node", "dist/main"]

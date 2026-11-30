@@ -1,5 +1,5 @@
 import { Entities } from 'src/shared/types/sqm';
-import { fileToBase64 } from 'src/shared/utils/file';
+import { assignCallsigns } from './callsigns';
 import {
   extractImagePaths,
   generateRandomString,
@@ -16,9 +16,10 @@ const getUnitFromGroupEntity = (entities: Entities) => {
     units.push({
       id: entities[key].id,
       side: entities[key].side,
-      rank: entities[key].Attributes.rank,
+      // mission.sqm omits default values: rank PRIVATE, empty description, zero rotation.
+      rank: entities[key].Attributes.rank ?? 'PRIVATE',
       type: entities[key].type,
-      description: entities[key].Attributes.description,
+      description: entities[key].Attributes.description ?? '',
       isPlayable: Boolean(entities[key].Attributes.isPlayable),
       inventory: entities[key].Attributes.Inventory ?? null,
       position: {
@@ -27,7 +28,7 @@ const getUnitFromGroupEntity = (entities: Entities) => {
           z: entities[key].PositionInfo.position[1],
           y: entities[key].PositionInfo.position[2],
         },
-        angles: entities[key].PositionInfo.angles,
+        angles: entities[key].PositionInfo.angles ?? [0, 0, 0],
       },
     });
   });
@@ -35,9 +36,15 @@ const getUnitFromGroupEntity = (entities: Entities) => {
   return units;
 };
 
-const getGroupsFromEntity = (entities: Entities) => {
+type MissionGroup = {
+  id: number;
+  side: Entities[0]['side'];
+  units: ReturnType<typeof getUnitFromGroupEntity>;
+};
+
+const collectGroups = (entities: Entities): MissionGroup[] => {
   const entitiesKeys = Object.keys(entities);
-  const groups = [];
+  const groups: MissionGroup[] = [];
 
   entitiesKeys.forEach((key, index) => {
     if (!index || !entities[key].dataType) return;
@@ -48,11 +55,21 @@ const getGroupsFromEntity = (entities: Entities) => {
         side: entities[key].side,
         units: getUnitFromGroupEntity(entities[key].Entities),
       });
+      return;
+    }
+
+    // Eden layers (and other containers) can hold groups too.
+    if (entities[key].Entities) {
+      groups.push(...collectGroups(entities[key].Entities));
     }
   });
 
   return groups;
 };
+
+/** Groups with lobby callsigns (`@Alpha X-Y` overrides respected). */
+const getGroupsFromEntity = (entities: Entities) =>
+  assignCallsigns(collectGroups(entities));
 
 const getVehicleType = (entity: Entities[0]) => {
   if (entity?.Attributes?.pylons) return 'air';
@@ -105,7 +122,7 @@ const getVehicles = (entities: Entities) => {
             z: entities?.[key]?.PositionInfo?.position?.[1] ?? 0,
             y: entities?.[key]?.PositionInfo?.position?.[2] ?? 0,
           },
-          angle: entities?.[key]?.PositionInfo?.angles?.[1] ?? 0,
+          angles: entities?.[key]?.PositionInfo?.angles ?? [0, 0, 0],
         },
       });
     }
@@ -121,16 +138,26 @@ const getMarkersFromEntity = (entities: Entities) => {
   entitiesKeys.forEach((key, index) => {
     if (!index) return;
 
+    // Eden layers hold markers too.
+    if (entities[key].dataType !== 'Marker' && entities[key].Entities) {
+      markers.push(...getMarkersFromEntity(entities[key].Entities));
+      return;
+    }
+
     switch (entities[key].dataType) {
       case 'Marker':
         markers.push({
           id: entities[key]?.id,
+          // Variable name: briefing links point to it (`<marker name='…'>`).
+          name: entities[key]?.name,
+          text: entities[key]?.text,
           markerType: entities[key]?.markerType,
           type: entities[key]?.type,
           colorName: entities[key]?.colorName,
           fillName: entities[key]?.fillName,
-          width: entities[key]?.a,
-          height: entities[key]?.b,
+          // Omitted in mission.sqm when 1.
+          width: entities[key]?.a ?? 1,
+          height: entities[key]?.b ?? 1,
           position: {
             angle: entities[key]?.angle ?? 0,
             coordinates: {
@@ -149,47 +176,40 @@ const getMarkersFromEntity = (entities: Entities) => {
   return markers;
 };
 
-const replacePathsWithBase64 = (
-  htmlText: string,
-  imagePaths: string[] = [],
-) => {
-  imagePaths.forEach((path) => {
-    const base64Data = fileToBase64(path);
-
-    if (base64Data) {
-      htmlText = htmlText.replaceAll(path, base64Data);
-    }
-  });
-
-  return htmlText;
-};
-
-const getDiaryContent = (missionPath: string, diaryContent: string) => {
-  diaryContent = diaryContent
+/**
+ * Briefing (`briefing.sqf`) with the Arma syntax normalized: forward slashes,
+ * `<img image=…>` → `<img src=…>`, unified "diary" subject and quotes.
+ */
+const normalizeBriefing = (briefing: string) =>
+  briefing
     .replaceAll(/\\/g, '/')
-    .replaceAll('image=', 'src=');
+    .replaceAll('image=', 'src=')
+    .replaceAll("'diary'", '"diary"')
+    .replaceAll("'Diary'", '"diary"')
+    .replaceAll('"Diary"', '"diary"')
+    .replaceAll('""', "'");
 
-  diaryContent = diaryContent.replaceAll('.JPG', '.jpg');
-  diaryContent = diaryContent.replaceAll('.PNG', '.png');
-  diaryContent = diaryContent.replaceAll('.JPEG', '.jpeg');
-  diaryContent = diaryContent.replaceAll('.PAA', '.paa');
-  diaryContent = diaryContent.replaceAll("'diary'", '"diary"');
-  diaryContent = diaryContent.replaceAll("'Diary'", '"diary"');
-  diaryContent = diaryContent.replaceAll('"Diary"', '"diary"');
-  diaryContent = diaryContent.replaceAll('""', "'");
+/** Paths of all `<img src>` in a normalized briefing. */
+const getBriefingImagePaths = (briefing: string) => extractImagePaths(briefing);
 
-  const imagePaths = extractImagePaths(diaryContent);
+/**
+ * Diary records of a normalized briefing. `<img src>` paths are replaced with
+ * the URLs from `imageUrls`; images without a URL are removed.
+ */
+const getDiaryContent = (
+  briefing: string,
+  imageUrls: ReadonlyMap<string, string> = new Map(),
+) => {
+  const diaryContent = briefing.replace(
+    /<img[^>]*?\ssrc=(['"])([^'"]+)\1[^>]*>/g,
+    (tag: string, quote: string, path: string) => {
+      const url = imageUrls.get(path);
 
-  imagePaths.forEach((path, index) => {
-    const filePath = `${missionPath}/${path}`;
-
-    imagePaths[index] = filePath;
-    diaryContent = diaryContent.replaceAll(path, filePath);
-  });
-
-  diaryContent = replacePathsWithBase64(diaryContent, imagePaths);
-  diaryContent = diaryContent.replaceAll(`${missionPath}/`, '');
-  diaryContent = diaryContent.replaceAll(missionPath, '');
+      return url
+        ? tag.replace(`${quote}${path}${quote}`, `${quote}${url}${quote}`)
+        : '';
+    },
+  );
 
   const diary: { id: string; name: string; value: string }[] = [];
 
@@ -212,6 +232,8 @@ export {
   getMarkersFromEntity,
   getGroupsFromEntity,
   getUnitFromGroupEntity,
-  getDiaryContent,
   getVehicles,
+  normalizeBriefing,
+  getBriefingImagePaths,
+  getDiaryContent,
 };
